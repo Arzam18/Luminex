@@ -1,0 +1,269 @@
+name: Luminex Android ARM64 NEON and DotProd
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android.yml'
+      - 'CMakeLists.txt'
+      - 'src/**'
+      - '.github/scripts/ci.sh'
+      - 'scripts/check-android-stack.py'
+      - 'README.md'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/android.yml'
+      - 'CMakeLists.txt'
+      - 'src/**'
+      - '.github/scripts/ci.sh'
+      - 'scripts/check-android-stack.py'
+      - 'README.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: luminex-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-validation:
+    name: Host build, NNUE and UCI validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v5
+
+      - name: Install upstream-required Clang 23
+        shell: bash
+        run: bash .github/scripts/ci.sh clang install
+
+      - name: Fetch and SHA-256 verify the pinned NNUE network
+        shell: bash
+        run: bash .github/scripts/ci.sh fetch-net net
+
+      - name: Build host reference with the pinned network embedded
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/host-reference -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++-23 \
+            -DLUMINEX_MARCH=x86-64-v3 \
+            -DLUMINEX_EMBED_PINNED=ON \
+            -DLUMINEX_NATIVE=OFF
+          cmake --build build/host-reference --target luminex --parallel 2
+          bash .github/scripts/ci.sh clang check build/host-reference
+
+      - name: Run UCI, NNUE load and reference bench
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=build/host-reference/luminex
+          printf 'uci\nisready\nquit\n' | "$BIN" | tee build/host-uci.txt
+          grep -q '^uciok$' build/host-uci.txt
+          grep -q '^readyok$' build/host-uci.txt
+          "$BIN" nnuecheck | tee build/host-nnuecheck.txt
+          grep -q 'nnuecheck:' build/host-nnuecheck.txt
+          "$BIN" bench | tee build/host-bench.txt
+          grep -q '^Nodes searched ' build/host-bench.txt
+
+  build-android:
+    name: Android Bionic ARM64 NEON and DotProd
+    runs-on: ubuntu-24.04
+    needs: host-validation
+    timeout-minutes: 75
+    env:
+      ANDROID_NDK_VERSION: r27c
+      ANDROID_API: 24
+      ANDROID_ABI: arm64-v8a
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v5
+
+      - name: Install Android NDK r27c directly
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/android-ndk-${ANDROID_NDK_VERSION}-linux.zip"
+          curl --fail --show-error --location \
+            --retry 8 --retry-all-errors --retry-delay 3 \
+            --connect-timeout 30 --max-time 1200 \
+            "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" \
+            --output "$ARCHIVE"
+          unzip -q "$ARCHIVE" -d "$GITHUB_WORKSPACE"
+          NDK="$GITHUB_WORKSPACE/android-ndk-${ANDROID_NDK_VERSION}"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang++"
+          test -x "$TOOLCHAIN/llvm-readelf"
+          test -x "$TOOLCHAIN/llvm-objdump"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+
+      - name: Fetch and SHA-256 verify the pinned NNUE network
+        shell: bash
+        run: bash .github/scripts/ci.sh fetch-net net
+
+      - name: Audit Android compiler-generated search stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/stack-audit
+          NET_NAME="$(sed -n 's#^pin_url=.*/##p' .github/scripts/ci.sh)"
+          "$ANDROID_TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang++" \
+            -std=c++23 -O3 -DNDEBUG -fno-exceptions -fno-rtti \
+            -funroll-loops -fomit-frame-pointer -march=armv8-a \
+            -pthread -Isrc -DLUMINEX_DEFAULT_NET=\"$NET_NAME\" \
+            -fstack-usage -c src/search.cpp -o build/stack-audit/search.o
+          test -s build/stack-audit/search.su
+          python3 scripts/check-android-stack.py --stack-usage build/stack-audit/search.su
+
+      - name: Build Android ARM64 NEON baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/android-arm64-neon -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-${ANDROID_API}" \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLUMINEX_MARCH=armv8-a \
+            -DLUMINEX_EMBED_PINNED=ON \
+            -DLUMINEX_NATIVE=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384'
+          cmake --build build/android-arm64-neon --target luminex --parallel 2
+          mkdir -p dist
+          cp build/android-arm64-neon/luminex dist/luminex-6.7.0-android-arm64-neon
+
+      - name: Verify baseline ARM64 NEON binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=dist/luminex-6.7.0-android-arm64-neon
+          READELF="$ANDROID_TOOLCHAIN/llvm-readelf"
+          OBJDUMP="$ANDROID_TOOLCHAIN/llvm-objdump"
+          test -s "$BIN"
+          file "$BIN" | tee dist/neon-file.txt
+          file "$BIN" | grep -q 'ELF 64-bit LSB pie executable, ARM aarch64'
+          "$READELF" -h "$BIN" | tee dist/neon-elf-header.txt
+          grep -q 'Type:.*DYN' dist/neon-elf-header.txt
+          grep -q 'Machine:.*AArch64' dist/neon-elf-header.txt
+          "$READELF" -lW "$BIN" | tee dist/neon-program-headers.txt
+          grep -Fq '/system/bin/linker64' dist/neon-program-headers.txt
+          python3 - dist/neon-program-headers.txt <<'PY'
+          import sys
+          aligns=[]
+          for line in open(sys.argv[1], encoding='utf-8'):
+              fields=line.split()
+              if fields and fields[0]=='LOAD': aligns.append(int(fields[-1],16))
+          if not aligns or any(x < 0x4000 for x in aligns):
+              raise SystemExit(f'bad PT_LOAD alignments: {[hex(x) for x in aligns]}')
+          print('PT_LOAD alignment:', [hex(x) for x in aligns])
+          PY
+          "$READELF" -dW "$BIN" | tee dist/neon-dynamic.txt
+          if grep -Fq 'libc++_shared.so' dist/neon-dynamic.txt; then
+            echo 'Unexpected libc++_shared.so dependency' >&2; exit 1
+          fi
+          "$OBJDUMP" -d "$BIN" > dist/neon-disassembly.txt
+          grep -Eiq '\b(sadalp|sqxtn|sqadd|smax|smin)\b' dist/neon-disassembly.txt || {
+            echo 'No expected baseline NEON instructions found' >&2; exit 1;
+          }
+          if grep -Eiq '\bsdot\b' dist/neon-disassembly.txt; then
+            echo 'Baseline NEON binary contains SDOT' >&2; exit 1;
+          fi
+
+      - name: Build Android ARM64 DotProd
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/android-arm64-dotprod -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-${ANDROID_API}" \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLUMINEX_MARCH=armv8.2-a+dotprod \
+            -DLUMINEX_EMBED_PINNED=ON \
+            -DLUMINEX_NATIVE=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384'
+          cmake --build build/android-arm64-dotprod --target luminex --parallel 2
+          cp build/android-arm64-dotprod/luminex dist/luminex-6.7.0-android-arm64-dotprod
+
+      - name: Verify ARM64 DotProd binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=dist/luminex-6.7.0-android-arm64-dotprod
+          READELF="$ANDROID_TOOLCHAIN/llvm-readelf"
+          OBJDUMP="$ANDROID_TOOLCHAIN/llvm-objdump"
+          test -s "$BIN"
+          file "$BIN" | tee dist/dotprod-file.txt
+          file "$BIN" | grep -q 'ELF 64-bit LSB pie executable, ARM aarch64'
+          "$READELF" -h "$BIN" | tee dist/dotprod-elf-header.txt
+          grep -q 'Type:.*DYN' dist/dotprod-elf-header.txt
+          grep -q 'Machine:.*AArch64' dist/dotprod-elf-header.txt
+          "$READELF" -lW "$BIN" | tee dist/dotprod-program-headers.txt
+          grep -Fq '/system/bin/linker64' dist/dotprod-program-headers.txt
+          python3 - dist/dotprod-program-headers.txt <<'PY'
+          import sys
+          aligns=[]
+          for line in open(sys.argv[1], encoding='utf-8'):
+              fields=line.split()
+              if fields and fields[0]=='LOAD': aligns.append(int(fields[-1],16))
+          if not aligns or any(x < 0x4000 for x in aligns):
+              raise SystemExit(f'bad PT_LOAD alignments: {[hex(x) for x in aligns]}')
+          print('PT_LOAD alignment:', [hex(x) for x in aligns])
+          PY
+          "$READELF" -dW "$BIN" | tee dist/dotprod-dynamic.txt
+          if grep -Fq 'libc++_shared.so' dist/dotprod-dynamic.txt; then
+            echo 'Unexpected libc++_shared.so dependency' >&2; exit 1
+          fi
+          "$OBJDUMP" -d "$BIN" > dist/dotprod-disassembly.txt
+          grep -Eiq '\bsdot\b' dist/dotprod-disassembly.txt || {
+            echo 'DotProd binary contains no SDOT instruction' >&2; exit 1;
+          }
+
+      - name: Package engine binaries and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          NETWORK="$(sed -n 's#^pin_url=.*/##p' .github/scripts/ci.sh)"
+          NET_SHA="$(sed -n 's/^pin_sha256=//p' .github/scripts/ci.sh)"
+          for variant in neon dotprod; do
+            {
+              echo 'Engine: Luminex 6.7.0'
+              echo 'Target: Android Bionic aarch64-linux-android'
+              echo 'Android API: 24'
+              echo 'NDK: r27c (27.2.12479018)'
+              echo "NNUE: $NETWORK"
+              echo "NNUE SHA-256: $NET_SHA"
+              echo "Variant: $variant"
+              echo 'Android search-worker stack: 8 MiB'
+              echo 'ELF: AArch64 PIE, /system/bin/linker64, PT_LOAD >= 16 KiB'
+              echo 'C++ runtime: static libc++'
+              if [[ "$variant" == neon ]]; then
+                echo 'ISA: ARMv8-A NEON; DotProd disabled'
+              else
+                echo 'ISA: ARMv8.2-A DotProd; SDOT enabled'
+              fi
+            } > "dist/${variant}-BUILD-INFO.txt"
+            sha256sum "dist/luminex-6.7.0-android-arm64-${variant}" > "dist/${variant}-SHA256SUMS"
+          done
+          mkdir -p artifact
+          cp dist/luminex-6.7.0-android-arm64-* artifact/
+          cp dist/*BUILD-INFO.txt dist/*SHA256SUMS artifact/
+          ls -lh artifact
+
+      - name: Upload Android ARM64 binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: Luminex-6.7.0-Android-ARM64-NEON-and-DotProd
+          path: artifact/*
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 9
