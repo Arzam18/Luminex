@@ -1,0 +1,39 @@
+Luminex 6.7.0 — Android ARM64 NEON and DotProd port
+
+Source changes
+--------------
+1. CMakeLists.txt
+   - Default ARM64 target march to armv8-a (baseline NEON); explicit
+     LUMINEX_MARCH=armv8.2-a+dotprod selects the optional DotProd build.
+   - Sanitize compiler-flag probe names so flags containing punctuation such
+     as '+' and '-' produce valid CMake variable identifiers.
+   - Preserve Apple Silicon's existing armv8.4-a default and x86 defaults.
+
+2. src/nnue_kernels.h
+   - Enable the ARM NEON header and kernel selection on AArch64 baseline.
+   - Add NEON kernels for int16 accumulator row updates, int32 cached
+     accumulator refresh, saturation, relation rows and relation combine.
+   - Add a signed-int8 by unsigned-int8 dot helper. Baseline ARMv8-A uses
+     widening multiplies and pairwise widening accumulation; the DotProd
+     variant uses SDOT. Quantized activations are in [0,127], so signed-byte
+     reinterpretation is exact.
+   - Keep the existing x86 AVX-family and portable scalar paths.
+
+3. src/thread.h
+   - Use an 8 MiB search-worker stack on Android only.
+   - Preserve the upstream 32 MiB desktop stack setting.
+
+4. scripts/check-android-stack.py
+   - Added an audit of compiler-generated search.cpp .su records, recursive
+     search frames, MAX_PLY, the search entry frame and configured Android
+     stack budget. Rejects unbounded dynamic stack allocations.
+
+5. .github/workflows/android.yml
+   - Added host build, pinned NNUE fetch/hash verification, UCI, NNUE and bench
+     validation.
+   - Added direct NDK r27c download and Android API 24 Bionic builds.
+   - Builds separate ARMv8-A NEON and ARMv8.2-A DotProd executables.
+   - Verifies AArch64 PIE, Android linker, 16 KiB PT_LOAD alignment, absence
+     of libc++_shared.so, baseline NEON instructions and DotProd SDOT.
+
+No NNUE network contents, search logic, or x86 kernels were replaced.

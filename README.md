@@ -247,6 +247,20 @@ that fails is closed with them.
 
 ## Build
 
+### Android ARM64 builds
+
+The Android workflow builds two Bionic executables from the same pinned,
+embedded NNUE network: ARMv8-A NEON (portable across ARM64 Android devices)
+and ARMv8.2-A DotProd (for CPUs with FEAT_DotProd). The baseline NEON dense
+kernel uses widening signed-byte multiplies and pairwise widening accumulation;
+the DotProd kernel uses SDOT. Both preserve the quantized activation range
+[0, 127] and produce the same integer dot products.
+
+Android search threads reserve an 8 MiB pthread stack. Desktop platforms keep
+the upstream 32 MiB reservation. Build and ELF checks are in
+`.github/workflows/android.yml`.
+
+
 You need C++23, CMake 3.20 or newer, and clang 23. Clang 23 builds main,
 every release from v6.7.0 and every OpenBench worker, and CI checks it. With
 lld and without PIE it is the fastest build measured; CMakeLists.txt sets

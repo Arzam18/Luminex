@@ -46,11 +46,12 @@ include(CheckCXXCompilerFlag)
 
 # Helper: check if a compile flag works
 function(try_add_flag flag)
-    string(REPLACE "=" "_" flag_var ${flag})
-    string(REPLACE "-" "_" flag_var ${flag_var})
-    check_cxx_compiler_flag(${flag} HAS_${flag_var})
-    if(HAS_${flag_var})
-        add_compile_options(${flag})
+    # Compiler flags such as armv8.2-a+dotprod contain punctuation that is
+    # awkward in CMake variable names. Sanitize the complete probe name.
+    string(MAKE_C_IDENTIFIER "HAS_${flag}" flag_var)
+    check_cxx_compiler_flag("${flag}" ${flag_var})
+    if(${flag_var})
+        add_compile_options("${flag}")
     endif()
 endfunction()
 
@@ -116,7 +117,12 @@ else()
         # but builds without the dot-product extension, and every Apple silicon
         # Mac has Armv8.4 with it, which the NEON network kernels need.
         if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+            # Apple silicon has FEAT_DotProd; the NEON kernels use it there.
             set(_lux_march_default "armv8.4-a")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64|arm64-v8a)$")
+            # Android and Linux ARM64 builds start at the architectural NEON
+            # baseline. DotProd is an explicit, separate build target.
+            set(_lux_march_default "armv8-a")
         elseif(CI)
             set(_lux_march_default "x86-64-v3")
         else()
@@ -131,7 +137,7 @@ else()
             set(_lux_march "${LUMINEX_MARCH}")
         endif()
         try_add_flag(-march=${_lux_march})
-        string(REPLACE "-" "_" _lux_march_ok "HAS__march_${_lux_march}")
+        string(MAKE_C_IDENTIFIER "HAS_-march=${_lux_march}" _lux_march_ok)
         if(NOT ${_lux_march_ok} AND NOT _lux_march STREQUAL "native")
             message(FATAL_ERROR "the compiler rejects -march=${_lux_march}")
         endif()
