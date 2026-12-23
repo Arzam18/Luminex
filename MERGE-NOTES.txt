@@ -1,0 +1,50 @@
+Luminex Android ARM64 port overlay
+==================================
+
+Base source
+-----------
+Adapted to upstream Luminex commit 34b19b7c0237f26db0fb6f4507f8055db7cd83a0
+(2026-12-22), engine version 6.7.0.
+
+Apply this overlay on top of that upstream source tree, preserving the paths.
+It contains only the Android-port files changed or added by this merge.
+
+What was carried forward
+------------------------
+- Android ARM64 API 24 CI workflow with separate ARMv8-A NEON and ARMv8.2-A
+  DotProd builds and ELF/ISA checks.
+- Android baseline NEON NNUE kernels adapted to the new flat relation-table
+  API in the current upstream NNUE implementation.
+- DotProd SDOT path remains a separate build target; the baseline build must
+  not contain SDOT.
+- Android worker stack size set to 8 MiB while retaining 32 MiB elsewhere.
+- Stack-usage audit script for recursive search frames.
+- CMake ARM64 baseline selection and compiler-flag probe fix.
+- Android libc++ formatter compatibility adjustment in src/types.h.
+
+What was intentionally not copied from the older port
+-----------------------------------------------------
+The older port snapshot predates the current upstream implementation and
+contains broad engine-core changes (including bitboard and search/thread
+implementation differences). Those older engine files were not overlaid on
+new upstream. The latest upstream search, threading, position, NNUE data
+layout, and engine logic remain the foundation.
+
+Validation performed in this workspace
+---------------------------------------
+- CMake host Release build completed.
+- Host UCI handshake returned uciok and readyok.
+- Updated Android workflow YAML parsed; bash -n passed on all 13 run steps.
+- AArch64 Android API 24 Clang syntax checks passed for armv8-a and
+  armv8.2-a+dotprod NNUE kernels.
+- Generated armv8-a assembly included NEON vector instructions and no SDOT;
+  DotProd assembly included SDOT.
+- Host compiler stack-usage audit estimated 2,809,216 bytes, below the
+  configured 8,388,608-byte Android worker stack.
+
+Important limitation
+--------------------
+A full Android NDK cross-build and final Android ELF verification were not
+run locally in this workspace. The GitHub Actions workflow performs those
+checks using Android NDK r30. The host stack audit is a proxy; CI repeats it
+with the actual Android NDK compiler before the Android builds.
