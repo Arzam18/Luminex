@@ -100,7 +100,7 @@ struct RelLanes {
 
 // A kernel set. n is the lane count (L1, a multiple of 32).
 struct Kernels {
-    const char* name;      // the level: avx512vnni, avx512, avxvnni, avx2, base, dotprod
+    const char* name;      // the level: x86 SIMD, dotprod, neon, or base
     L2Layout l2_layout;
     bool l3_batched;       // reads L3 interleaved for batched VNNI when L2 = 16 and L3 % 4 = 0
     int rel_block;         // lanes a block of the arranged relation rows (rel_rows), 0: rows as the file has them
@@ -199,8 +199,9 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 #include <immintrin.h>
 #define LK_X86 1
 #endif
-#if defined(__ARM_FEATURE_DOTPROD)
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#define LK_NEON 1
 #endif
 
 // ---- the level, from what the compiler targets ----
@@ -234,6 +235,9 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 #elif defined(LK_DOTPROD)
 #define LK_NAME "dotprod"
 #define LK_ID 5
+#elif defined(LK_NEON)
+#define LK_NAME "neon"
+#define LK_ID 6
 #else
 #define LK_NAME "base"
 #define LK_ID 4
@@ -352,6 +356,30 @@ inline float bias_add(float b, int32_t d, float s) {
 // LUMINEX_DISPATCH off: rounded as the compiler contracts it (one FMA wherever
 // the target has FMA, under GCC's and Clang's default contraction).
 inline float bias_add(float b, int32_t d, float s) { return b + float(d) * s; }
+#endif
+
+#if defined(LK_NEON)
+// Exact signed-int8 x unsigned-int8 dot product on AArch64. Quantized
+// activations are in [0,127], so they can be reinterpreted as positive s8
+// values. The baseline uses widening multiplies plus pairwise widening adds;
+// the DotProd build uses SDOT for the same int32 result.
+inline int32_t dot_i8_neon(const int8_t* w, const uint8_t* a, int n) {
+    int32x4_t acc = vdupq_n_s32(0);
+    int i = 0;
+#if defined(LK_DOTPROD)
+    for (; i + 16 <= n; i += 16)
+        acc = vdotq_s32(acc, vld1q_s8(w + i), vreinterpretq_s8_u8(vld1q_u8(a + i)));
+#else
+    for (; i + 8 <= n; i += 8) {
+        const int8x8_t weights = vld1_s8(w + i);
+        const int8x8_t activations = vreinterpret_s8_u8(vld1_u8(a + i));
+        acc = vpadalq_s16(acc, vmull_s8(weights, activations));
+    }
+#endif
+    int32_t sum = vaddvq_s32(acc);
+    for (; i < n; ++i) sum += int32_t(w[i]) * int32_t(a[i]);
+    return sum;
+}
 #endif
 
 #if defined(LK_AVX2)
@@ -508,6 +536,9 @@ inline void add_row(int16_t* acc, const int16_t* w, int n) {
         _mm_storeu_si128((__m128i*)(acc + l), _mm_add_epi16(
             _mm_loadu_si128((const __m128i*)(acc + l)),
             _mm_loadu_si128((const __m128i*)(w + l))));
+#elif defined(LK_NEON)
+    for (int l = 0; l < n; l += 8)
+        vst1q_s16(acc + l, vaddq_s16(vld1q_s16(acc + l), vld1q_s16(w + l)));
 #else
     // int arithmetic, then the conversion to int16_t keeps it modulo 2^16 (C++20)
     for (int l = 0; l < n; ++l) acc[l] = int16_t(int(acc[l]) + int(w[l]));
@@ -548,6 +579,14 @@ inline void delta_rows(const int16_t* parent, int16_t* child, const int16_t* add
         if constexpr (A1) v = _mm_add_epi16(v, _mm_loadu_si128((const __m128i*)(add1 + l)));
         _mm_storeu_si128((__m128i*)(child + l), v);
     }
+#elif defined(LK_NEON)
+    for (int l = 0; l < n; l += 8) {
+        int16x8_t v = vaddq_s16(vld1q_s16(parent + l), vld1q_s16(add0 + l));
+        v = vsubq_s16(v, vld1q_s16(sub0 + l));
+        if constexpr (S1) v = vsubq_s16(v, vld1q_s16(sub1 + l));
+        if constexpr (A1) v = vaddq_s16(v, vld1q_s16(add1 + l));
+        vst1q_s16(child + l, v);
+    }
 #else
     for (int l = 0; l < n; ++l) {
         int v = int(parent[l]) + int(add0[l]) - int(sub0[l]);
@@ -571,6 +610,12 @@ inline void init_bias(int16_t* acc, const int32_t* bias, int n) {
             _mm256_storeu_si256((__m256i*)(acc + l + 16), _mm512_cvtsepi32_epi16(b1));
         }
     }
+#elif defined(LK_NEON)
+    const int32x4_t lo = vdupq_n_s32(-32768), hi = vdupq_n_s32(32767);
+    for (int l = 0; l < n; l += 4) {
+        const int32x4_t b = vminq_s32(vmaxq_s32(vld1q_s32(bias + l), lo), hi);
+        vst1_s16(acc + l, vqmovn_s32(b));
+    }
 #else
     for (int l = 0; l < n; ++l)
         acc[l] = int16_t(bias[l] < -32768 ? -32768 : (bias[l] > 32767 ? 32767 : bias[l]));
@@ -588,6 +633,9 @@ inline void add_row_i32(int32_t* acc, const int16_t* w, int n) {
         _mm256_storeu_si256((__m256i*)(acc + l), _mm256_add_epi32(
             _mm256_loadu_si256((const __m256i*)(acc + l)),
             _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(w + l)))));
+#elif defined(LK_NEON)
+    for (int l = 0; l < n; l += 4)
+        vst1q_s32(acc + l, vaddq_s32(vld1q_s32(acc + l), vmovl_s16(vld1_s16(w + l))));
 #else
     for (int l = 0; l < n; ++l) acc[l] += w[l];
 #endif
@@ -603,6 +651,9 @@ inline void sub_row_i32(int32_t* acc, const int16_t* w, int n) {
         _mm256_storeu_si256((__m256i*)(acc + l), _mm256_sub_epi32(
             _mm256_loadu_si256((const __m256i*)(acc + l)),
             _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(w + l)))));
+#elif defined(LK_NEON)
+    for (int l = 0; l < n; l += 4)
+        vst1q_s32(acc + l, vsubq_s32(vld1q_s32(acc + l), vmovl_s16(vld1_s16(w + l))));
 #else
     for (int l = 0; l < n; ++l) acc[l] -= w[l];
 #endif
@@ -620,6 +671,12 @@ inline void store_saturated(int16_t* dst, const int32_t* src, int n) {
         // packs works per 128-bit half: reorder the 64-bit quarters back
         __m256i p = _mm256_permute4x64_epi64(_mm256_packs_epi32(lo, hi), 0xD8);
         _mm256_storeu_si256((__m256i*)(dst + l), p);
+    }
+#elif defined(LK_NEON)
+    const int32x4_t lo = vdupq_n_s32(-32768), hi = vdupq_n_s32(32767);
+    for (int l = 0; l < n; l += 4) {
+        const int32x4_t v = vminq_s32(vmaxq_s32(vld1q_s32(src + l), lo), hi);
+        vst1_s16(dst + l, vqmovn_s32(v));
     }
 #else
     for (int l = 0; l < n; ++l) dst[l] = int16_t(src[l] < -32768 ? -32768 : (src[l] > 32767 ? 32767 : src[l]));
@@ -695,6 +752,15 @@ void refresh_cached(int32_t* entry, const int16_t* const* sub, int nsub,
     int l = 0;
     for (; l + 8 * VW <= n; l += 8 * VW) refresh_tile<8>(entry, sub, nsub, add, nadd, lanes, l);
     for (; l < n; l += 32) refresh_tile<32 / VW>(entry, sub, nsub, add, nadd, lanes, l);   // L1 is a multiple of 32
+#elif defined(LK_NEON)
+    const int32x4_t lo = vdupq_n_s32(-32768), hi = vdupq_n_s32(32767);
+    for (int l = 0; l < n; l += 4) {
+        int32x4_t v = vld1q_s32(entry + l);
+        for (int i = 0; i < nsub; ++i) v = vsubq_s32(v, vmovl_s16(vld1_s16(sub[i] + l)));
+        for (int i = 0; i < nadd; ++i) v = vaddq_s32(v, vmovl_s16(vld1_s16(add[i] + l)));
+        vst1q_s32(entry + l, v);
+        vst1_s16(lanes + l, vqmovn_s32(vminq_s32(vmaxq_s32(v, lo), hi)));
+    }
 #else
     for (int i = 0; i < nsub; ++i) sub_row_i32(entry, sub[i], n);
     for (int i = 0; i < nadd; ++i) add_row_i32(entry, add[i], n);
@@ -796,6 +862,19 @@ void rel_rows(const int16_t* parent, int16_t* child, const int8_t* table, const 
     int l = 0;
     for (; l + R * RELV_BLOCK <= T; l += R * RELV_BLOCK) rel_tile<R>(parent, child, table, add, na, sub, ns, T, bias, l);
     for (; l < T; l += 64) rel_tile<64 / RELV_BLOCK>(parent, child, table, add, na, sub, ns, T, bias, l);
+#elif defined(LK_NEON)
+    for (int l = 0; l < T; l += 8) {
+        int16x8_t v = vld1q_s16(parent + l);
+        for (int i = 0; i < na; ++i) {
+            const int8_t* row = table + size_t(add[i]) * size_t(T) + size_t(l);
+            v = vaddq_s16(v, vmovl_s8(vld1_s8(row)));
+        }
+        for (int i = 0; i < ns; ++i) {
+            const int8_t* row = table + size_t(sub[i]) * size_t(T) + size_t(l);
+            v = vsubq_s16(v, vmovl_s8(vld1_s8(row)));
+        }
+        vst1q_s16(child + l, v);
+    }
 #else
     for (int l = 0; l < T; ++l) {
         int v = parent[l];
@@ -837,7 +916,7 @@ void combine_rel(int16_t* out, const int16_t* psq, const int16_t* rel, int T, in
         const __m128i r = _mm_sll_epi16(_mm_min_epi16(_mm_max_epi16(_mm_loadu_si128((const __m128i*)(rel + l)), lo), hi), sh);
         _mm_storeu_si128((__m128i*)(out + l), _mm_adds_epi16(_mm_loadu_si128((const __m128i*)(psq + l)), r));
     }
-#elif defined(LK_DOTPROD)
+#elif defined(LK_NEON)
     const int16x8_t lo = vdupq_n_s16(int16_t(-NNUE_REL_L)), hi = vdupq_n_s16(int16_t(NNUE_REL_L));
     const int16x8_t sh = vdupq_n_s16(int16_t(rs));
     for (int l = 0; l < T; l += 8) {
@@ -1200,7 +1279,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     uint8_t h3_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L3; ++o) h3_i8[o] = round_u8(h3[o] * 127.0f);
     return bias_add(t.out_b, dot_i8_128(t.out_w, h3_i8, L3), t.icso);
-#elif defined(LK_DOTPROD)
+#elif defined(LK_NEON)
     uint8_t h_i8[2 * NNUE_L1_MAX];
     // SCReLU and quantization, 8 lanes a pass in NEON
     for (int l = 0; l < L1; l += 8) {
@@ -1248,48 +1327,32 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     if (act_nonzero) { long long nz = 0; for (int i = 0; i < 2 * L1; ++i) nz += (h_i8[i] != 0); *act_nonzero += nz; }
     const int total_in = 2 * L1;
     float h2[NNUE_DENSE_MAX];
-    // L2: output-major dots via SDOT (int8 weights x uint8 activations)
+    // L2: baseline uses widening NEON multiply/accumulate; DotProd uses SDOT.
     for (int o = 0; o < L2; ++o) {
-        int32x4_t acc = vdupq_n_s32(0);
         const int8_t* w = &t.l2_w[static_cast<size_t>(o) * total_in];
-        for (int i = 0; i < total_in; i += 16) {
-            int8x16_t wv = vld1q_s8(w + i);
-            uint8x16_t hv = vld1q_u8(h_i8 + i);
-            acc = vdotq_s32(acc, wv, hv);
-        }
-        int32_t dot = vaddvq_s32(acc);
-        float s = bias_add(t.l2_b[o], dot, t.ics2[o]);
-        float c = s < 0 ? 0 : (s > 1 ? 1 : s);
+        const int32_t dot = dot_i8_neon(w, h_i8, total_in);
+        const float s = bias_add(t.l2_b[o], dot, t.ics2[o]);
+        const float c = s < 0 ? 0 : (s > 1 ? 1 : s);
         h2[o] = c * c;
     }
     uint8_t h2_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L2; ++o) h2_i8[o] = round_u8(h2[o] * 127.0f);
     float h3[NNUE_DENSE_MAX];
-    // L3: same SDOT pattern over L2 inputs
+    // L3: the same exact signed/unsigned dot helper over L2 inputs.
     for (int o = 0; o < L3; ++o) {
-        int32x4_t acc = vdupq_n_s32(0);
         const int8_t* w = &t.l3_w[static_cast<size_t>(o) * L2];
-        for (int i = 0; i < L2; i += 16) {
-            int8x16_t wv = vld1q_s8(w + i);
-            uint8x16_t hv = vld1q_u8(h2_i8 + i);
-            acc = vdotq_s32(acc, wv, hv);
-        }
-        int32_t dot = vaddvq_s32(acc);
-        float s = bias_add(t.l3_b[o], dot, t.ics3[o]);
-        float c = s < 0 ? 0 : (s > 1 ? 1 : s);
+        const int32_t dot = dot_i8_neon(w, h2_i8, L2);
+        const float s = bias_add(t.l3_b[o], dot, t.ics3[o]);
+        const float c = s < 0 ? 0 : (s > 1 ? 1 : s);
         h3[o] = c * c;
     }
     uint8_t h3_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L3; ++o) h3_i8[o] = round_u8(h3[o] * 127.0f);
-    // output layer: L3=32 is a multiple of 16, no tail handling needed
-    int32x4_t acc = vdupq_n_s32(0);
-    for (int i = 0; i < L3; i += 16)
-        acc = vdotq_s32(acc, vld1q_s8(t.out_w + i), vld1q_u8(h3_i8 + i));
-    int32_t dot = vaddvq_s32(acc);
+    // The output width is a multiple of eight in supported network formats.
+    const int32_t dot = dot_i8_neon(t.out_w, h3_i8, L3);
     return bias_add(t.out_b, dot, t.icso);
 #else
-    // Portable int8 path: the universal x86-64 build's base level, ARM without
-    // the dot product, any other CPU.
+    // Portable int8 path for CPUs without a dedicated vector kernel.
     uint8_t h_i8[2 * NNUE_L1_MAX];
     for (int l = 0; l < L1; ++l) {
         float s  = *src(0, l)  * FT_WINV; float c  = s  < 0 ? 0 : (s  > 1 ? 1 : s);
@@ -1420,6 +1483,7 @@ constexpr Kernels kernels = {
 #undef LK_AVX2
 #undef LK_AVXVNNI
 #undef LK_DOTPROD
+#undef LK_NEON
 #undef LK_NAME
 #undef LK_ID
 #undef LK_DISPATCH

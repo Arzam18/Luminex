@@ -302,7 +302,11 @@ namespace std {
 template <>
 struct formatter<luminex::Move> {
     constexpr auto parse(format_parse_context& ctx) { return ctx.begin(); }
-    auto format(const luminex::Move& m, format_context& ctx) const {
+
+    // A generic context keeps formatter formattability checks compatible with
+    // libc++ versions shipped in Android NDK toolchains.
+    template <class FormatContext>
+    auto format(const luminex::Move& m, FormatContext& ctx) const {
         return std::format_to(ctx.out(), "{}", luminex::to_uci_string(m));
     }
 };

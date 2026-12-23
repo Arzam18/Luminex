@@ -9,9 +9,8 @@
 // 19 MB. A thread for each search would allocate and clear them before every move.
 //
 // Its stack has SEARCH_THREAD_STACK bytes whatever the platform's default for secondary threads is (1 MiB on Windows,
-// 512 KiB on macOS), since every search frame holds 4 KiB move lists: with 512 KiB the first search overflows. The size is
-// a reservation, and pages are committed only as the search touches them. If the stack cannot be had, the jobs run on a
-// default thread rather than not at all.
+// 512 KiB on macOS). Android uses a smaller, compiler-audited 8 MiB reservation; other platforms use 32 MiB. Pages
+// are committed only as the search touches them. If the stack cannot be had, the jobs run on a default thread instead.
 
 #include <condition_variable>
 #include <cstddef>
@@ -24,7 +23,14 @@
 
 namespace luminex {
 
+#if defined(__ANDROID__)
+// Android search workers use an 8 MiB pthread stack. The audit workflow
+// measures the recursive search frames for the target compiler and rejects
+// the build if the conservative estimate reaches this reservation.
+inline constexpr std::size_t SEARCH_THREAD_STACK = std::size_t(8) * 1024 * 1024;
+#else
 inline constexpr std::size_t SEARCH_THREAD_STACK = std::size_t(32) * 1024 * 1024;
+#endif
 
 // One thread gives the jobs and waits for them
 class SearchThread {

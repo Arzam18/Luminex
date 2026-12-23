@@ -90,8 +90,8 @@ void copy_for_null(Position& pos);
 // build, CMake LUMINEX_DISPATCH). Only then do the levels below offer a choice.
 bool simd_dispatch();
 
-// The kernels' instruction-set level in use: avx512vnni, avx512, avxvnni,
-// avx2 or base on x86-64, and dotprod or base on ARM.
+// The kernels' instruction-set level in use: x86 SIMD levels, dotprod or
+// baseline NEON on ARM64, and base where no vector level is available.
 const char* simd_level();
 
 // The levels this build carries, best first (the values of the SimdLevel
